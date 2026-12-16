@@ -1,0 +1,23 @@
+version: 0.2
+
+# Variables que inyecta el proyecto CodeBuild (infra): AWS_ACCOUNT_ID, ECR_REPOSITORY,
+# ECR_PRIMARY_REGION, DEPLOY_ENV, DEPLOY_REGIONS, CONTAINER_NAME.
+env:
+  shell: bash
+  variables:
+    DOCKER_BUILDKIT: "1"
+
+phases:
+  pre_build:
+    on-failure: ABORT
+    commands:
+      - export TAG="${CODEBUILD_RESOLVED_SOURCE_VERSION:-}"
+      - bash scripts/preflight.sh "$TAG"
+      - export REGISTRY="${AWS_ACCOUNT_ID}.dkr.ecr.${ECR_PRIMARY_REGION}.amazonaws.com"
+      - aws ecr get-login-password --region "$ECR_PRIMARY_REGION" | docker login --username AWS --password-stdin "$REGISTRY"
+  build:
+    on-failure: ABORT
+    commands:
+      - docker build --platform linux/amd64 --target test .
+      - bash scripts/publish.sh "$TAG"
+      - bash scripts/deploy.sh "$TAG"
