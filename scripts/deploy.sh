@@ -3,7 +3,12 @@
 # En cada región la task definition apunta, por digest, al repo ECR de esa misma región.
 # Uso: deploy.sh <git-sha>
 #
-# Opcionales: REPLICA_TIMEOUT (seg, default 900) y REPLICA_POLL_INTERVAL (seg, default 10).
+# Las regiones se despliegan en orden; si una falla, las siguientes no se tocan (fail-fast).
+#
+# Opcionales (segundos):
+#   REPLICA_TIMEOUT (default 900), REPLICA_POLL_INTERVAL (default 10): espera de la imagen.
+#   ROLLOUT_TIMEOUT (default 300), ROLLOUT_POLL_INTERVAL (default 10): espera de rolloutState
+#   después de services-stable (ECS puede tardar unos segundos en pasarlo a COMPLETED).
 set -euo pipefail
 
 # shellcheck source=scripts/lib.sh
@@ -15,6 +20,11 @@ validate_tag "$TAG"
 
 REPLICA_TIMEOUT="${REPLICA_TIMEOUT:-900}"
 REPLICA_POLL_INTERVAL="${REPLICA_POLL_INTERVAL:-10}"
+ROLLOUT_TIMEOUT="${ROLLOUT_TIMEOUT:-300}"
+ROLLOUT_POLL_INTERVAL="${ROLLOUT_POLL_INTERVAL:-10}"
+for v in REPLICA_TIMEOUT REPLICA_POLL_INTERVAL ROLLOUT_TIMEOUT ROLLOUT_POLL_INTERVAL; do
+  [[ "${!v}" =~ ^[0-9]+$ ]] || die "$v='${!v}' debe ser un número entero de segundos"
+done
 
 # Campos que describe-task-definition devuelve pero register-task-definition no acepta.
 READONLY_FIELDS='del(.taskDefinitionArn, .revision, .status, .requiresAttributes,
@@ -109,39 +119,49 @@ deploy_region() {
   }
 
   log "$region: esperando services-stable..."
-  local wait_ok=1
-  aws ecs wait services-stable --region "$region" --cluster "$cluster" --services "$service" ||
-    wait_ok=0
+  if ! aws ecs wait services-stable --region "$region" --cluster "$cluster" --services "$service"; then
+    warn "$region: services-stable falló; reviso el estado del rollout"
+  fi
 
-  # Verifica que el servicio quedó en la revisión nueva y que el rollout terminó.
-  local final final_td primary_td rollout reason
-  final=$(aws ecs describe-services --region "$region" --cluster "$cluster" \
-    --services "$service" --output json) || {
-    err "$region: no se pudo leer el estado final del servicio"
-    return 1
-  }
-  final_td=$(jq -r '.services[0].taskDefinition' <<<"$final")
-  primary_td=$(jq -r '[.services[0].deployments[] | select(.status == "PRIMARY")][0].taskDefinition // ""' <<<"$final")
-  rollout=$(jq -r '[.services[0].deployments[] | select(.status == "PRIMARY")][0].rolloutState // "DESCONOCIDO"' <<<"$final")
-  reason=$(jq -r --arg td "$new_td" '[.services[0].deployments[] | select(.taskDefinition == $td)][0].rolloutStateReason // ""' <<<"$final")
+  # Sondea hasta que el servicio quede en la revisión nueva con rolloutState COMPLETED.
+  # services-stable puede volver antes de que ECS marque el rollout como COMPLETED.
+  local deadline=$((SECONDS + ROLLOUT_TIMEOUT)) final final_td primary_td rollout reason
+  while :; do
+    final=$(aws ecs describe-services --region "$region" --cluster "$cluster" \
+      --services "$service" --output json) || {
+      err "$region: no se pudo leer el estado del servicio"
+      return 1
+    }
+    final_td=$(jq -r '.services[0].taskDefinition' <<<"$final")
+    primary_td=$(jq -r '[.services[0].deployments[] | select(.status == "PRIMARY")][0].taskDefinition // ""' <<<"$final")
+    rollout=$(jq -r '[.services[0].deployments[] | select(.status == "PRIMARY")][0].rolloutState // "DESCONOCIDO"' <<<"$final")
+    reason=$(jq -r --arg td "$new_td" '[.services[0].deployments[] | select(.taskDefinition == $td)][0].rolloutStateReason // ""' <<<"$final")
 
-  if [[ "$final_td" != "$new_td" ]]; then
-    err "$region: el circuit breaker hizo rollback a $final_td; $new_td no se estabilizó${reason:+ (motivo: $reason)}"
-    return 1
-  fi
-  if [[ "$primary_td" != "$new_td" ]]; then
-    err "$region: el deployment PRIMARY usa $primary_td, no $new_td"
-    return 1
-  fi
-  if [[ "$rollout" != "COMPLETED" ]]; then
-    err "$region: rolloutState=$rollout${reason:+ (motivo: $reason)}"
-    return 1
-  fi
-  if [[ $wait_ok -eq 0 ]]; then
-    warn "$region: services-stable falló, pero el rollout quedó en COMPLETED"
-  fi
-  log "$region: desplegado $new_td (rollout COMPLETED)"
-  return 0
+    if [[ "$final_td" != "$new_td" ]]; then
+      err "$region: el circuit breaker hizo rollback a $final_td; $new_td no se estabilizó${reason:+ (motivo: $reason)}"
+      return 1
+    fi
+    if [[ "$primary_td" != "$new_td" ]]; then
+      err "$region: el deployment PRIMARY usa $primary_td, no $new_td"
+      return 1
+    fi
+    case "$rollout" in
+      COMPLETED)
+        log "$region: desplegado $new_td (rollout COMPLETED)"
+        return 0
+        ;;
+      FAILED)
+        err "$region: rolloutState=FAILED${reason:+ (motivo: $reason)}"
+        return 1
+        ;;
+    esac
+    if ((SECONDS >= deadline)); then
+      err "$region: el rollout no terminó en ${ROLLOUT_TIMEOUT}s; último rolloutState=$rollout${reason:+ (motivo: $reason)}"
+      return 1
+    fi
+    log "$region: rolloutState=$rollout; reviso de nuevo en ${ROLLOUT_POLL_INTERVAL}s"
+    sleep "$ROLLOUT_POLL_INTERVAL"
+  done
 }
 
 log "deploy $ECR_REPOSITORY:$TAG en env $DEPLOY_ENV"
@@ -150,11 +170,17 @@ primary_digest=$(wait_for_image "$ECR_PRIMARY_REGION") ||
   die "la imagen $TAG no está disponible en la región primaria $ECR_PRIMARY_REGION"
 log "digest en $ECR_PRIMARY_REGION: $primary_digest"
 
+read -r -a regions <<<"$DEPLOY_REGIONS"
 summary=()
-failed=0
-for entry in $DEPLOY_REGIONS; do
+failed_region=""
+for entry in "${regions[@]}"; do
   region="${entry%%:*}"
   reg="${entry##*:}"
+
+  if [[ -n "$failed_region" ]]; then
+    summary+=("$region: sin tocar (se detuvo tras el fallo en $failed_region)")
+    continue
+  fi
   log "=== $region ($reg) ==="
 
   if [[ "$region" == "$ECR_PRIMARY_REGION" ]]; then
@@ -162,13 +188,13 @@ for entry in $DEPLOY_REGIONS; do
   else
     if ! digest=$(wait_for_image "$region"); then
       summary+=("$region: falló (imagen no disponible)")
-      failed=1
+      failed_region="$region"
       continue
     fi
     if [[ "$digest" != "$primary_digest" ]]; then
       err "el digest en $region ($digest) no coincide con $ECR_PRIMARY_REGION ($primary_digest); alguien subió otra imagen con el tag $TAG directo en $region"
       summary+=("$region: falló (digest distinto)")
-      failed=1
+      failed_region="$region"
       continue
     fi
     log "digest en $region: $digest (coincide con $ECR_PRIMARY_REGION)"
@@ -181,7 +207,7 @@ for entry in $DEPLOY_REGIONS; do
     3) summary+=("$region: omitido (sin servicio)") ;;
     *)
       summary+=("$region: falló")
-      failed=1
+      failed_region="$region"
       ;;
   esac
 done
@@ -190,4 +216,7 @@ log "=== resumen ==="
 for line in "${summary[@]}"; do
   log "  $line"
 done
-exit "$failed"
+if [[ -n "$failed_region" ]]; then
+  err "el deploy se detuvo en $failed_region"
+  exit 1
+fi
