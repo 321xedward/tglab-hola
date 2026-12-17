@@ -4,7 +4,7 @@ from fastapi.testclient import TestClient
 from app.config import load_settings
 from app.main import app
 
-ENV_VARS = ["APP_MARKET", "APP_MARKET_LABEL", "TIP_ENABLED", "AWS_REGION", "APP_ENV", "PORT"]
+ENV_VARS = ["APP_MARKET", "APP_MARKET_LABEL", "TIP_ENABLED", "AWS_REGION", "APP_ENV", "PORT", "APP_VERSION"]
 
 
 @pytest.fixture(autouse=True)
@@ -35,6 +35,7 @@ def test_root_defaults(client):
         "propina": True,
         "region": "local",
         "ambiente": "local",
+        "version": "dev",
     }
 
 
@@ -90,6 +91,16 @@ def test_invalid_market_falls_back_to_mx(client, monkeypatch):
     body = client.get("/").json()
     assert body["mercado"] == "MX"
     assert body["mercado_label"] == "México"
+
+
+def test_version_from_env(client, monkeypatch):
+    monkeypatch.setenv("APP_VERSION", "6960d74")
+    assert client.get("/").json()["version"] == "6960d74"
+
+
+def test_version_blank_falls_back_to_dev(client, monkeypatch):
+    monkeypatch.setenv("APP_VERSION", "  ")
+    assert client.get("/").json()["version"] == "dev"
 
 
 @pytest.mark.parametrize(

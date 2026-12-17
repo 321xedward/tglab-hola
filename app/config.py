@@ -20,6 +20,7 @@ class Settings:
     region: str
     env: str
     port: int
+    version: str
 
 
 def _env(name: str) -> str:
@@ -68,4 +69,5 @@ def load_settings() -> Settings:
         region=_env("AWS_REGION") or "local",
         env=_env("APP_ENV") or "local",
         port=_parse_port(_env("PORT")),
+        version=_env("APP_VERSION") or "dev",
     )

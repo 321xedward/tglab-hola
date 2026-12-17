@@ -21,4 +21,5 @@ def root() -> dict:
         "propina": s.tip_enabled,
         "region": s.region,
         "ambiente": s.env,
+        "version": s.version,
     }

@@ -25,6 +25,6 @@ case $rc in
 esac
 
 log "build $IMAGE"
-docker build --platform linux/amd64 -t "$IMAGE" .
+docker build --platform linux/amd64 --build-arg "APP_VERSION=${TAG:0:7}" -t "$IMAGE" .
 log "push $IMAGE"
 docker push "$IMAGE"
