@@ -23,7 +23,7 @@ Tests run in the `test` stage of the Dockerfile, so Docker is all you need:
 
     docker build --platform linux/amd64 --target test .
     docker build --platform linux/amd64 --build-arg APP_VERSION=$(git rev-parse --short=7 HEAD) -t tglab-hola .
-    docker run --rm --read-only -p 8080:8080 -e APP_MARKET=ES tglab-hola
+    docker run --rm --platform linux/amd64 --read-only -p 8080:8080 -e APP_MARKET=ES tglab-hola
     curl localhost:8080/health
     curl localhost:8080/
 
