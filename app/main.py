@@ -15,7 +15,7 @@ def health() -> str:
 def root() -> dict:
     s = load_settings()
     return {
-        "mensaje": f"¡Hola desde {s.market_label}!",
+        "mensaje": f"¡Hola desde demo {s.market_label}!",
         "mercado": s.market,
         "mercado_label": s.market_label,
         "propina": s.tip_enabled,
