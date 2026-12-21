@@ -31,20 +31,33 @@ The image runs as UID 10001, writes nothing to disk, logs to stdout and exits cl
 
 ## Deployment
 
-A merge to `main` triggers the CodeBuild project, which runs `buildspec.yml`:
+Which commit runs in each region is set in `deploy/targets.json`, one full commit SHA per
+region in `DEPLOY_REGIONS`:
 
-1. `scripts/preflight.sh` checks the required variables, the commit SHA, and that the
-   credentials belong to `AWS_ACCOUNT_ID`.
-2. `docker build --target test` runs the test suite.
-3. `scripts/publish.sh` builds the image and pushes it to ECR in `ECR_PRIMARY_REGION`, tagged
-   with the full commit SHA (never `latest`). Tags are immutable: if the tag already exists,
-   as in a retried build, build and push are skipped.
-4. `scripts/deploy.sh` goes through `DEPLOY_REGIONS` in order. In each region it waits for the
-   replicated image, checks that its digest matches the primary region's, registers a new
-   revision of the service's current task definition with only the container image changed,
-   updates the service, and waits until the rollout is `COMPLETED`. The first region that fails
-   stops the deploy; the remaining regions are left untouched and listed in the summary. A region
-   whose cluster or service does not exist yet only gets the image, with a warning.
+    {"us-east-1": "<40-char SHA>", "us-west-2": "<40-char SHA>"}
+
+A push to `main` triggers the CodeBuild project, which runs `buildspec.yml`.
+`scripts/preflight.sh` checks the required variables and the credentials, and
+`scripts/changes.sh` compares the push with the previous `main` commit
+(`CODEBUILD_WEBHOOK_PREV_COMMIT`) to pick the mode:
+
+- `build`: the manifest did not change. Run the tests, then `scripts/publish.sh` builds the
+  image and pushes it to ECR in `ECR_PRIMARY_REGION`, tagged with the full commit SHA. Nothing
+  is deployed. Tags are immutable; if the tag already exists, as in a retried build, build and
+  push are skipped.
+- `deploy`: only the manifest changed. No image is built.
+- `build deploy`: the manifest and other files changed, or the previous commit cannot be
+  determined. Publish first, then deploy. A commit cannot deploy its own image: the manifest
+  can only point to SHAs that are already in ECR.
+
+`scripts/deploy.sh` first validates the manifest (exactly the regions in `DEPLOY_REGIONS`, full
+SHAs only), then goes through the regions in order. For each one it waits for that region's
+SHA in ECR, checks that the digest matches the primary region's, and leaves the region alone
+if its service already runs that digest. Otherwise it
+registers a new revision of the service's current task definition with only the container
+image changed, updates the service, and waits until the rollout is `COMPLETED`. The first
+region that fails stops the deploy; the remaining regions are left untouched and listed in the
+summary. A region whose cluster or service does not exist yet is skipped with a warning.
 
 Waits can be tuned with `REPLICA_TIMEOUT` (900 s), `REPLICA_POLL_INTERVAL` (10 s),
 `ROLLOUT_TIMEOUT` (300 s) and `ROLLOUT_POLL_INTERVAL` (10 s).
@@ -52,6 +65,7 @@ Waits can be tuned with `REPLICA_TIMEOUT` (900 s), `REPLICA_POLL_INTERVAL` (10 s
 ## Contract with the infrastructure
 
 This app decides which image runs; the infrastructure decides how it runs.
+The image each region runs is pinned in `deploy/targets.json`; to change it, merge a change to that file.
 
 The CI project must inject these variables (`REQUIRED_VARS` in `scripts/lib.sh`); if any is
 missing, the build fails before calling AWS:
