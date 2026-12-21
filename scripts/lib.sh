@@ -44,6 +44,46 @@ validate_tag() {
   [[ "$tag" =~ ^[0-9a-f]{7,40}$ ]] || die "el tag '$tag' no parece un SHA de git"
 }
 
+# validate_full_sha SHA: SHA completo de git (40 hex en minúscula).
+validate_full_sha() {
+  [[ "${1:-}" =~ ^[0-9a-f]{40}$ ]]
+}
+
+# read_manifest FILE: valida deploy/targets.json sin llamar a AWS.
+# Debe ser un objeto JSON cuyas claves sean exactamente las regiones de DEPLOY_REGIONS
+# y cuyos valores sean SHAs completos.
+read_manifest() {
+  local file="$1" entry region sha bad=0
+  [[ -f "$file" ]] || die "no existe el manifiesto $file"
+  jq -e 'type == "object"' "$file" >/dev/null 2>&1 ||
+    die "$file no es un objeto JSON válido"
+
+  local expected=() key
+  for entry in $DEPLOY_REGIONS; do expected+=("${entry%%:*}"); done
+  for region in "${expected[@]}"; do
+    if ! jq -e --arg r "$region" 'has($r)' "$file" >/dev/null; then
+      err "$file: falta la región $region (DEPLOY_REGIONS=$DEPLOY_REGIONS)"
+      bad=1
+      continue
+    fi
+    sha=$(jq -r --arg r "$region" '.[$r] | if type == "string" then . else tojson end' "$file")
+    if ! validate_full_sha "$sha"; then
+      err "$file: el SHA de $region ('$sha') debe tener 40 caracteres hexadecimales en minúscula"
+      bad=1
+    fi
+  done
+  while IFS= read -r key; do
+    if [[ " ${expected[*]} " != *" $key "* ]]; then
+      err "$file: la región '$key' no está en DEPLOY_REGIONS ($DEPLOY_REGIONS)"
+      bad=1
+    fi
+  done < <(jq -r 'keys[]' "$file")
+  [[ $bad -eq 0 ]] || exit 1
+}
+
+# manifest_sha FILE REGION: SHA del manifiesto para la región (ya validado con read_manifest).
+manifest_sha() { jq -r --arg r "$2" '.[$r]' "$1"; }
+
 registry_for() { printf '%s.dkr.ecr.%s.amazonaws.com' "$AWS_ACCOUNT_ID" "$1"; }
 
 # image_digest REGION TAG: imprime el digest de la imagen con ese tag.

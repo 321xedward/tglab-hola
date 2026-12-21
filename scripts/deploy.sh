@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Despliega la imagen <git-sha> en los servicios ECS de cada región de DEPLOY_REGIONS.
+# Reconcilia cada región de DEPLOY_REGIONS con el SHA que fija el manifiesto (deploy/targets.json).
 # En cada región la task definition apunta, por digest, al repo ECR de esa misma región.
-# Uso: deploy.sh <git-sha>
+# Si la región ya corre ese digest, no se toca.
+# Uso: deploy.sh <manifiesto>
 #
 # Las regiones se despliegan en orden; si una falla, las siguientes no se tocan (fail-fast).
 #
@@ -15,8 +16,9 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 validate_contract
-TAG="${1:-}"
-validate_tag "$TAG"
+MANIFEST="${1:-}"
+[[ -n "$MANIFEST" ]] || die "uso: deploy.sh <manifiesto> (ej. deploy/targets.json)"
+read_manifest "$MANIFEST"
 
 REPLICA_TIMEOUT="${REPLICA_TIMEOUT:-900}"
 REPLICA_POLL_INTERVAL="${REPLICA_POLL_INTERVAL:-10}"
@@ -30,12 +32,12 @@ done
 READONLY_FIELDS='del(.taskDefinitionArn, .revision, .status, .requiresAttributes,
   .compatibilities, .registeredAt, .registeredBy, .deregisteredAt)'
 
-# wait_for_image REGION: espera a que exista TAG en la región e imprime su digest.
+# wait_for_image REGION TAG: espera a que exista TAG en la región e imprime su digest.
 wait_for_image() {
-  local region="$1" deadline=$((SECONDS + REPLICA_TIMEOUT)) rc digest
+  local region="$1" tag="$2" deadline=$((SECONDS + REPLICA_TIMEOUT)) rc digest
   while :; do
     rc=0
-    digest=$(image_digest "$region" "$TAG") || rc=$?
+    digest=$(image_digest "$region" "$tag") || rc=$?
     case $rc in
       0)
         printf '%s\n' "$digest"
@@ -45,18 +47,19 @@ wait_for_image() {
       *) return 1 ;;
     esac
     if ((SECONDS >= deadline)); then
-      err "la imagen $ECR_REPOSITORY:$TAG no apareció en $region después de ${REPLICA_TIMEOUT}s"
+      err "la imagen $ECR_REPOSITORY:$tag no apareció en $region después de ${REPLICA_TIMEOUT}s"
       return 1
     fi
-    log "$region: esperando la imagen $TAG (replicación)..." >&2
+    log "$region: esperando la imagen $tag (replicación)..." >&2
     sleep "$REPLICA_POLL_INTERVAL"
   done
 }
 
-# deploy_region REGION REG DIGEST: 0 desplegado, 3 omitido (sin servicio), 1 falló.
+# deploy_region REGION REG DIGEST TAG: 0 desplegado, 3 omitido (sin servicio),
+# 4 sin cambios (ya corre ese digest), 1 falló.
 # Errores explícitos (|| return): set -e no aplica dentro de funciones llamadas con ||.
 deploy_region() {
-  local region="$1" reg="$2" digest="$3"
+  local region="$1" reg="$2" digest="$3" tag="$4"
   local cluster="tglab-${DEPLOY_ENV}-${reg}-ecs"
   local service="tglab-${DEPLOY_ENV}-${reg}-hola"
   local image_ref
@@ -90,6 +93,12 @@ deploy_region() {
   if [[ "$count" != "1" ]]; then
     err "$region: la task definition $current_td tiene $count contenedores llamados '$CONTAINER_NAME' (se esperaba 1)"
     return 1
+  fi
+  local running
+  running=$(jq -r --arg c "$CONTAINER_NAME" '.taskDefinition.containerDefinitions[] | select(.name == $c) | .image' <<<"$td_json")
+  if [[ "$running" == "$image_ref" ]]; then
+    log "$region: ya corre $digest (${tag:0:7}); sin cambios"
+    return 4
   fi
   input=$(jq --arg c "$CONTAINER_NAME" --arg img "$image_ref" "
     (.tags // []) as \$tags
@@ -164,11 +173,7 @@ deploy_region() {
   done
 }
 
-log "deploy $ECR_REPOSITORY:$TAG en env $DEPLOY_ENV"
-
-primary_digest=$(wait_for_image "$ECR_PRIMARY_REGION") ||
-  die "la imagen $TAG no está disponible en la región primaria $ECR_PRIMARY_REGION"
-log "digest en $ECR_PRIMARY_REGION: $primary_digest"
+log "deploy de $ECR_REPOSITORY según $MANIFEST en env $DEPLOY_ENV"
 
 read -r -a regions <<<"$DEPLOY_REGIONS"
 summary=()
@@ -181,18 +186,28 @@ for entry in "${regions[@]}"; do
     summary+=("$region: sin tocar (se detuvo tras el fallo en $failed_region)")
     continue
   fi
-  log "=== $region ($reg) ==="
+  tag=$(manifest_sha "$MANIFEST" "$region")
+  log "=== $region ($reg): ${tag} ==="
+
+  # El digest de referencia es el de la región primaria para ese SHA; las réplicas deben coincidir.
+  if ! primary_digest=$(wait_for_image "$ECR_PRIMARY_REGION" "$tag"); then
+    err "la imagen $tag no está disponible en la región primaria $ECR_PRIMARY_REGION"
+    summary+=("$region: falló (imagen $tag no disponible en $ECR_PRIMARY_REGION)")
+    failed_region="$region"
+    continue
+  fi
 
   if [[ "$region" == "$ECR_PRIMARY_REGION" ]]; then
     digest="$primary_digest"
+    log "digest en $region: $digest"
   else
-    if ! digest=$(wait_for_image "$region"); then
+    if ! digest=$(wait_for_image "$region" "$tag"); then
       summary+=("$region: falló (imagen no disponible)")
       failed_region="$region"
       continue
     fi
     if [[ "$digest" != "$primary_digest" ]]; then
-      err "el digest en $region ($digest) no coincide con $ECR_PRIMARY_REGION ($primary_digest); alguien subió otra imagen con el tag $TAG directo en $region"
+      err "el digest en $region ($digest) no coincide con $ECR_PRIMARY_REGION ($primary_digest); alguien subió otra imagen con el tag $tag directo en $region"
       summary+=("$region: falló (digest distinto)")
       failed_region="$region"
       continue
@@ -201,10 +216,11 @@ for entry in "${regions[@]}"; do
   fi
 
   rc=0
-  deploy_region "$region" "$reg" "$digest" || rc=$?
+  deploy_region "$region" "$reg" "$digest" "$tag" || rc=$?
   case $rc in
-    0) summary+=("$region: desplegado") ;;
+    0) summary+=("$region: desplegado ${tag:0:7}") ;;
     3) summary+=("$region: omitido (sin servicio)") ;;
+    4) summary+=("$region: sin cambios (ya corre ${tag:0:7})") ;;
     *)
       summary+=("$region: falló")
       failed_region="$region"
