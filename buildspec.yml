@@ -18,6 +18,22 @@ phases:
   build:
     on-failure: ABORT
     commands:
-      - docker build --platform linux/amd64 --target test .
-      - bash scripts/publish.sh "$TAG"
-      - bash scripts/deploy.sh "$TAG"
+      # Asignación y export por separado: así un fallo de changes.sh falla el comando.
+      - MODE="$(bash scripts/changes.sh)"
+      - export MODE
+      # Bloques literales: un ": " dentro del comando haría que YAML lo lea como mapa.
+      - |
+        case "$MODE" in
+          "build" | "deploy" | "build deploy") echo "MODE=$MODE" ;;
+          *) echo "ERROR: MODE inválido '$MODE'" >&2; false ;;
+        esac
+      - |
+        case "$MODE" in
+          build*) docker build --platform linux/amd64 --target test . && bash scripts/publish.sh "$TAG" ;;
+          *) echo "MODE=$MODE: sin build ni push" ;;
+        esac
+      - |
+        case "$MODE" in
+          *deploy) bash scripts/deploy.sh deploy/targets.json ;;
+          *) echo "MODE=$MODE: sin deploy" ;;
+        esac
